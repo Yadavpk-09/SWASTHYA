@@ -2,7 +2,6 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import authRoutes from './routes/authRoutes.js';
 import planRoutes from './routes/planRoutes.js';
 import exerciseRoutes from './routes/exerciseRoutes.js';
@@ -281,8 +280,8 @@ app.get('/api/health', (req, res) => {
 });
 
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(PORT, () => {
-    console.log(`SWASTHYA Backend API Server v2.0 running on http://localhost:${PORT}`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SWASTHYA Backend API Server v2.0 running on http://0.0.0.0:${PORT} (NODE_ENV=${process.env.NODE_ENV || 'development'})`);
   });
 }
 
