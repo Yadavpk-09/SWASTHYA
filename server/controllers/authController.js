@@ -199,7 +199,7 @@ export const sendRegistrationOtp = async (req, res) => {
     } catch (mailErr) {
       console.error('Failed to send registration OTP email:', mailErr);
       return res.status(503).json({
-        error: 'Could not send verification email right now. Please check SMTP configuration in server/.env and try again.'
+        error: 'Could not send verification email right now. On Render free tier, configure BREVO_API_KEY + BREVO_SENDER_EMAIL (or RESEND_API_KEY) in Environment variables.'
       });
     }
 
@@ -850,7 +850,7 @@ export const forgotPassword = async (req, res) => {
     } catch (mailErr) {
       console.error('Failed to send password reset email:', mailErr);
       return res.status(503).json({
-        error: 'Unable to send verification email right now. Verify SMTP settings in server/.env or check your internet connection.'
+        error: 'Unable to send verification email right now. On Render free tier, configure BREVO_API_KEY + BREVO_SENDER_EMAIL (or RESEND_API_KEY) in Environment variables.'
       });
     }
 

@@ -6,22 +6,116 @@ let cachedSmtpKey = '';
 let cachedEtherealTransporter = null;
 let cachedEtherealAccount = null;
 
+function getEnv(name) {
+  return (process.env[name] || '').trim();
+}
+
+export function isResendConfigured() {
+  return Boolean(getEnv('RESEND_API_KEY'));
+}
+
+export function isBrevoConfigured() {
+  return Boolean(getEnv('BREVO_API_KEY'));
+}
+
 export function isSmtpConfigured() {
-  const user = (process.env.SMTP_USER || '').trim();
-  const pass = (process.env.SMTP_PASS || '').trim();
-  return Boolean(user && pass);
+  return Boolean(getEnv('SMTP_USER') && getEnv('SMTP_PASS'));
 }
 
 export function getEmailDeliveryMode() {
-  return isSmtpConfigured() ? 'smtp' : 'ethereal';
+  if (isBrevoConfigured()) return 'brevo';
+  if (isResendConfigured()) return 'resend';
+  if (isSmtpConfigured()) return 'smtp';
+  return 'ethereal';
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendViaBrevo({ to, subject, text, html }) {
+  const apiKey = getEnv('BREVO_API_KEY');
+  const senderEmail = getEnv('BREVO_SENDER_EMAIL') || getEnv('SMTP_USER');
+  const senderName = getEnv('BREVO_SENDER_NAME') || 'SWASTHYA Platform';
+
+  if (!senderEmail) {
+    throw new Error('BREVO_SENDER_EMAIL is required when using BREVO_API_KEY.');
+  }
+
+  const resp = await fetchWithTimeout('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'api-key': apiKey
+    },
+    body: JSON.stringify({
+      sender: { name: senderName, email: senderEmail },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text
+    })
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.message || `Brevo API failed with status ${resp.status}`);
+  }
+
+  return {
+    sent: true,
+    deliveryMode: 'smtp', // real inbox delivery (frontend shows standard inbox message)
+    provider: 'brevo',
+    messageId: data?.messageId || null,
+    previewUrl: null
+  };
+}
+
+async function sendViaResend({ to, subject, text, html }) {
+  const apiKey = getEnv('RESEND_API_KEY');
+  const from = getEnv('RESEND_FROM') || getEnv('SMTP_FROM') || 'SWASTHYA <onboarding@resend.dev>';
+
+  const resp = await fetchWithTimeout('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({
+      from,
+      to: [to],
+      subject,
+      html,
+      text
+    })
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.message || `Resend API failed with status ${resp.status}`);
+  }
+
+  return {
+    sent: true,
+    deliveryMode: 'smtp', // real inbox delivery
+    provider: 'resend',
+    messageId: data?.id || null,
+    previewUrl: null
+  };
 }
 
 async function getTransporter() {
   if (isSmtpConfigured()) {
-    const user = process.env.SMTP_USER.trim();
-    const pass = process.env.SMTP_PASS.trim();
-    const host = (process.env.SMTP_HOST || (user.toLowerCase().endsWith('@gmail.com') ? 'smtp.gmail.com' : '')).trim();
-    const port = Number(process.env.SMTP_PORT || 465);
+    const user = getEnv('SMTP_USER');
+    const pass = getEnv('SMTP_PASS');
+    const host = getEnv('SMTP_HOST') || (user.toLowerCase().endsWith('@gmail.com') ? 'smtp.gmail.com' : '');
+    const port = Number(getEnv('SMTP_PORT') || 465);
     const secure = process.env.SMTP_SECURE !== undefined
       ? String(process.env.SMTP_SECURE).toLowerCase() === 'true'
       : port === 465;
@@ -29,12 +123,15 @@ async function getTransporter() {
     const key = `${host}:${port}:${secure}:${user}`;
     if (!cachedSmtpTransporter || cachedSmtpKey !== key) {
       if (!host) {
-        throw new Error('SMTP_HOST is missing in server/.env.');
+        throw new Error('SMTP_HOST is missing.');
       }
       cachedSmtpTransporter = nodemailer.createTransport({
         host,
         port,
         secure,
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
         auth: { user, pass }
       });
       cachedSmtpKey = key;
@@ -43,17 +140,20 @@ async function getTransporter() {
     return {
       transporter: cachedSmtpTransporter,
       deliveryMode: 'smtp',
-      from: (process.env.SMTP_FROM || `SWASTHYA Platform <${user}>`).trim()
+      from: getEnv('SMTP_FROM') || `SWASTHYA Platform <${user}>`
     };
   }
 
-  // Fallback: real SMTP delivery via Ethereal test inbox (no fake success; returns live email preview URL)
+  // Fallback: real SMTP delivery via Ethereal test inbox (works locally; note Render free tier blocks outbound SMTP ports)
   if (!cachedEtherealTransporter) {
     cachedEtherealAccount = await nodemailer.createTestAccount();
     cachedEtherealTransporter = nodemailer.createTransport({
       host: cachedEtherealAccount.smtp.host,
       port: cachedEtherealAccount.smtp.port,
       secure: cachedEtherealAccount.smtp.secure,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
       auth: {
         user: cachedEtherealAccount.user,
         pass: cachedEtherealAccount.pass
@@ -65,7 +165,35 @@ async function getTransporter() {
   return {
     transporter: cachedEtherealTransporter,
     deliveryMode: 'ethereal',
-    from: (process.env.SMTP_FROM || `SWASTHYA Platform <${cachedEtherealAccount.user}>`).trim()
+    from: getEnv('SMTP_FROM') || `SWASTHYA Platform <${cachedEtherealAccount.user}>`
+  };
+}
+
+async function dispatchEmail({ to, subject, text, html, label }) {
+  // Prefer HTTPS email APIs (port 443) — works on Render free tier where SMTP ports 25/465/587 are blocked
+  if (isBrevoConfigured()) {
+    const result = await sendViaBrevo({ to, subject, text, html });
+    console.log(`[EMAIL] ${label} dispatched via Brevo HTTPS API to ${to}`);
+    return result;
+  }
+
+  if (isResendConfigured()) {
+    const result = await sendViaResend({ to, subject, text, html });
+    console.log(`[EMAIL] ${label} dispatched via Resend HTTPS API to ${to}`);
+    return result;
+  }
+
+  const { transporter, deliveryMode, from } = await getTransporter();
+  const info = await transporter.sendMail({ from, to, subject, text, html });
+  const previewUrl = deliveryMode === 'ethereal' ? nodemailer.getTestMessageUrl(info) : null;
+  console.log(`[EMAIL] ${label} dispatched (${deliveryMode}) to ${to}${previewUrl ? ` | Preview: ${previewUrl}` : ''}`);
+
+  return {
+    sent: true,
+    deliveryMode,
+    provider: deliveryMode,
+    messageId: info.messageId,
+    previewUrl
   };
 }
 
@@ -93,12 +221,10 @@ function buildCodeEmailHtml({ heading, greeting, intro, code, expiresInMinutes, 
 }
 
 export async function sendPasswordResetEmail({ to, name, code, expiresInMinutes = 15 }) {
-  const { transporter, deliveryMode, from } = await getTransporter();
   const displayName = name || 'Athlete';
-
-  const info = await transporter.sendMail({
-    from,
+  return dispatchEmail({
     to,
+    label: 'Password reset email',
     subject: `${code} is your SWASTHYA password reset code`,
     text: `Hello ${displayName},\n\nYour SWASTHYA password reset verification code is: ${code}\n\nThis code expires in ${expiresInMinutes} minutes. If you did not request a password reset, you can safely ignore this email.`,
     html: buildCodeEmailHtml({
@@ -110,25 +236,13 @@ export async function sendPasswordResetEmail({ to, name, code, expiresInMinutes 
       footerNote: 'If you did not request this password reset, please ignore this email — your account remains secure.'
     })
   });
-
-  const previewUrl = deliveryMode === 'ethereal' ? nodemailer.getTestMessageUrl(info) : null;
-  console.log(`[EMAIL] Password reset email dispatched (${deliveryMode}) to ${to}${previewUrl ? ` | Preview: ${previewUrl}` : ''}`);
-
-  return {
-    sent: true,
-    deliveryMode,
-    messageId: info.messageId,
-    previewUrl
-  };
 }
 
 export async function sendRegistrationOtpEmail({ to, name, code, expiresInMinutes = 10 }) {
-  const { transporter, deliveryMode, from } = await getTransporter();
   const displayName = name || 'there';
-
-  const info = await transporter.sendMail({
-    from,
+  return dispatchEmail({
     to,
+    label: 'Registration OTP email',
     subject: `${code} is your SWASTHYA verification OTP`,
     text: `Hello ${displayName},\n\nYour SWASTHYA email verification OTP is: ${code}\n\nThis code expires in ${expiresInMinutes} minutes. If you did not create an account on SWASTHYA, please ignore this email.`,
     html: buildCodeEmailHtml({
@@ -140,14 +254,4 @@ export async function sendRegistrationOtpEmail({ to, name, code, expiresInMinute
       footerNote: 'If you did not attempt to register on SWASTHYA, you can safely ignore this message.'
     })
   });
-
-  const previewUrl = deliveryMode === 'ethereal' ? nodemailer.getTestMessageUrl(info) : null;
-  console.log(`[EMAIL] Registration OTP email dispatched (${deliveryMode}) to ${to}${previewUrl ? ` | Preview: ${previewUrl}` : ''}`);
-
-  return {
-    sent: true,
-    deliveryMode,
-    messageId: info.messageId,
-    previewUrl
-  };
 }
