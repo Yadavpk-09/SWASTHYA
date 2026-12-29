@@ -1,4 +1,5 @@
 // server/server.js
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -15,8 +16,6 @@ import assessmentRoutes from './routes/assessmentRoutes.js';
 import breathingRoutes from './routes/breathingRoutes.js';
 import roadmapRoutes from './routes/roadmapRoutes.js';
 import nutritionRoutes from './routes/nutritionRoutes.js';
-
-dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5000;

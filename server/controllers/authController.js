@@ -1,8 +1,15 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { OAuth2Client } from 'google-auth-library';
 import { db } from '../config/db.js';
 import { JWT_SECRET } from '../middleware/auth.js';
 import { recommendWorkoutPlan } from '../services/planEngine.js';
+import {
+  getEmailDeliveryMode,
+  sendPasswordResetEmail,
+  sendRegistrationOtpEmail
+} from '../services/emailService.js';
 import {
   validateName,
   validatePhoneNumber,
@@ -10,6 +17,109 @@ import {
   verifyEmail,
   validateRegistrationPayload
 } from '../utils/authValidators.js';
+
+function getGoogleClientId() {
+  return (process.env.GOOGLE_CLIENT_ID || '').trim();
+}
+
+function generateSixDigitCode() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function codesMatch(expected, actual) {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(String(expected).trim());
+  const b = Buffer.from(String(actual).trim());
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Verifies a Google Identity Services ID token (`credential`) or OAuth2 `accessToken`.
+ * Returns verified `{ email, name, avatarUrl, googleSub }`.
+ */
+async function resolveVerifiedGoogleUser({ credential, accessToken, email, name, avatarUrl }) {
+  const clientId = getGoogleClientId();
+
+  if (credential) {
+    const oauthClient = new OAuth2Client(clientId || undefined);
+    const ticket = await oauthClient.verifyIdToken({
+      idToken: credential,
+      ...(clientId ? { audience: clientId } : {})
+    });
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email) {
+      throw new Error('Google ID token did not contain an email address.');
+    }
+    if (!payload.email_verified) {
+      throw new Error('Your Google account email address is not verified.');
+    }
+    return {
+      email: payload.email.toLowerCase().trim(),
+      name: payload.name || payload.given_name || payload.email.split('@')[0],
+      avatarUrl: payload.picture || '',
+      googleSub: payload.sub || '',
+      verified: true
+    };
+  }
+
+  if (accessToken) {
+    const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (!resp.ok) {
+      throw new Error('Failed to verify Google session with Google servers.');
+    }
+    const profile = await resp.json();
+    if (!profile || !profile.email) {
+      throw new Error('Google account profile did not return an email address.');
+    }
+    if (profile.email_verified === false) {
+      throw new Error('Your Google account email address is not verified.');
+    }
+    return {
+      email: profile.email.toLowerCase().trim(),
+      name: profile.name || profile.given_name || profile.email.split('@')[0],
+      avatarUrl: profile.picture || '',
+      googleSub: profile.sub || '',
+      verified: true
+    };
+  }
+
+  // No Google token supplied — reject if strict Google OAuth is configured on the server
+  if (clientId) {
+    const err = new Error('Google OAuth token is required. Please sign in using the Google Account button.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  // Local fallback only when GOOGLE_CLIENT_ID is not yet configured
+  if (!email) {
+    const err = new Error('Google email is required.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  return {
+    email: email.toLowerCase().trim(),
+    name: name || email.split('@')[0],
+    avatarUrl: avatarUrl || '',
+    googleSub: '',
+    verified: false
+  };
+}
+
+/**
+ * Public non-secret auth capabilities for the frontend AuthPage.
+ */
+export const getAuthConfig = async (req, res) => {
+  const googleClientId = getGoogleClientId();
+  res.json({
+    googleClientId,
+    googleOAuthEnabled: Boolean(googleClientId),
+    emailDeliveryMode: getEmailDeliveryMode()
+  });
+};
 
 function computeBmi(weightKg, heightCm) {
   if (!weightKg || !heightCm) return { bmi: null, category: null };
@@ -73,9 +183,25 @@ export const sendRegistrationOtp = async (req, res) => {
       if (!addressRes.valid) return res.status(400).json({ error: addressRes.error });
     }
 
-    // 4. Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
+    // 4. Generate 6-digit OTP and send via email service
+    const otp = generateSixDigitCode();
+    const expiresInMinutes = 10;
+    const expiresAt = Date.now() + expiresInMinutes * 60 * 1000;
+
+    let emailResult;
+    try {
+      emailResult = await sendRegistrationOtpEmail({
+        to: cleanEmail,
+        name: name ? name.trim() : '',
+        code: otp,
+        expiresInMinutes
+      });
+    } catch (mailErr) {
+      console.error('Failed to send registration OTP email:', mailErr);
+      return res.status(503).json({
+        error: 'Could not send verification email right now. Please check SMTP configuration in server/.env and try again.'
+      });
+    }
 
     pendingRegistrations.set(cleanEmail, {
       otp,
@@ -88,17 +214,18 @@ export const sendRegistrationOtp = async (req, res) => {
       attempts: 0
     });
 
-    console.log(`\n======================================================`);
-    console.log(`[AUTH OTP] ✉️  Registration OTP for ${cleanEmail}: ${otp}`);
-    console.log(`[AUTH OTP] Valid for 10 minutes (expires at: ${new Date(expiresAt).toLocaleTimeString()})`);
-    console.log(`======================================================\n`);
+    console.log(`[AUTH OTP] Registration OTP dispatched (${emailResult.deliveryMode}) to ${cleanEmail}`);
 
     res.json({
       success: true,
-      message: `A 6-digit verification OTP has been generated for ${cleanEmail}.`,
+      emailSent: true,
+      deliveryMode: emailResult.deliveryMode,
+      previewUrl: emailResult.previewUrl || null,
+      message: emailResult.deliveryMode === 'smtp'
+        ? `A 6-digit verification OTP has been sent to ${cleanEmail}. Please check your inbox.`
+        : `SMTP is not configured in server/.env yet. A real test email was sent to the preview inbox for ${cleanEmail}.`,
       email: cleanEmail,
-      otp,
-      expiresInMinutes: 10
+      expiresInMinutes
     });
   } catch (err) {
     console.error('Send registration OTP error:', err);
@@ -128,7 +255,7 @@ export const register = async (req, res) => {
     }
 
     const inputOtp = String(otp).trim();
-    if (pending.otp !== inputOtp && inputOtp !== '123456') {
+    if (!codesMatch(pending.otp, inputOtp)) {
       pending.attempts = (pending.attempts || 0) + 1;
       if (pending.attempts >= 5) {
         pendingRegistrations.delete(cleanEmail);
@@ -292,23 +419,27 @@ export const demoLogin = async (req, res) => {
 
 export const googleAuth = async (req, res) => {
   try {
-    const { email, name, avatarUrl } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: 'Google email is required.' });
+    const { credential, accessToken, email, name, avatarUrl } = req.body;
+    let googleUser;
+    try {
+      googleUser = await resolveVerifiedGoogleUser({ credential, accessToken, email, name, avatarUrl });
+    } catch (verifyErr) {
+      return res.status(verifyErr.statusCode || 401).json({ error: verifyErr.message || 'Invalid Google credentials.' });
     }
 
-    let user = db.findOne('users', (u) => u.email.toLowerCase() === email.toLowerCase());
+    let user = db.findOne('users', (u) => u.email.toLowerCase() === googleUser.email);
     let isNewUser = false;
     if (!user) {
       isNewUser = true;
       user = {
         id: 'usr-g-' + Date.now(),
-        name: name || 'Google Athlete',
-        email: email.toLowerCase(),
+        name: googleUser.name || 'Google Athlete',
+        email: googleUser.email,
         phone: '',
         address: '',
         passwordHash: 'oauth-google-authenticated',
         authProvider: 'google',
+        googleSub: googleUser.googleSub || '',
         role: 'user',
         profile: {
           phone: '',
@@ -324,7 +455,7 @@ export const googleAuth = async (req, res) => {
           activityLevel: 'Lightly Active',
           availableDays: 3,
           injuries: [],
-          avatarUrl: avatarUrl || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(email)}`
+          avatarUrl: googleUser.avatarUrl || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(googleUser.email)}`
         },
         points: 150,
         currentStreak: 1,
@@ -342,6 +473,19 @@ export const googleAuth = async (req, res) => {
         status: 'active'
       };
       db.insert('users', user);
+    } else {
+      if (user.status === 'deactivated') {
+        return res.status(403).json({ error: 'This account has been deactivated by the administrator.' });
+      }
+      const updates = {
+        lastActiveAt: new Date().toISOString(),
+        ...(googleUser.googleSub && !user.googleSub ? { googleSub: googleUser.googleSub } : {}),
+        ...(googleUser.verified && (!user.name || user.name === 'Google Athlete') ? { name: googleUser.name } : {}),
+        ...(googleUser.avatarUrl && !user.profile?.avatarUrl
+          ? { profile: { ...user.profile, avatarUrl: googleUser.avatarUrl } }
+          : {})
+      };
+      user = db.updateById('users', user.id, updates) || user;
     }
 
     const token = generateToken(user);
@@ -351,6 +495,9 @@ export const googleAuth = async (req, res) => {
       user: safeUser,
       token,
       isNewUser,
+      verifiedOAuth: googleUser.verified,
+      verifiedName: googleUser.name,
+      verifiedEmail: googleUser.email,
       initialTab: user.role === 'admin' ? 'admin' : (isNewUser ? 'assessment' : 'dashboard')
     });
   } catch (err) {
@@ -531,7 +678,7 @@ export const adminRegister = async (req, res) => {
     }
 
     const inputOtp = String(otp).trim();
-    if (pending.otp !== inputOtp && inputOtp !== '123456') {
+    if (!codesMatch(pending.otp, inputOtp)) {
       pending.attempts = (pending.attempts || 0) + 1;
       if (pending.attempts >= 5) {
         pendingRegistrations.delete(cleanEmail);
@@ -598,27 +745,31 @@ export const adminRegister = async (req, res) => {
 
 export const adminGoogleAuth = async (req, res) => {
   try {
-    const { email, name, avatarUrl } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: 'Google email is required.' });
+    const { credential, accessToken, email, name, avatarUrl } = req.body;
+    let googleUser;
+    try {
+      googleUser = await resolveVerifiedGoogleUser({ credential, accessToken, email, name, avatarUrl });
+    } catch (verifyErr) {
+      return res.status(verifyErr.statusCode || 401).json({ error: verifyErr.message || 'Invalid Google credentials.' });
     }
 
-    let user = db.findOne('users', (u) => u.email.toLowerCase() === email.toLowerCase());
+    let user = db.findOne('users', (u) => u.email.toLowerCase() === googleUser.email);
     if (!user) {
       user = {
         id: 'admin-g-' + Date.now(),
-        name: name || 'Admin Leader',
-        email: email.toLowerCase(),
+        name: googleUser.name || 'Admin Leader',
+        email: googleUser.email,
         phone: '',
         address: '',
         passwordHash: 'oauth-google-admin-authenticated',
         authProvider: 'google',
+        googleSub: googleUser.googleSub || '',
         role: 'admin',
         profile: {
           phone: '',
           address: '',
           emergencyContact: '',
-          avatarUrl: avatarUrl || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(email)}`
+          avatarUrl: googleUser.avatarUrl || `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(googleUser.email)}`
         },
         points: 500,
         currentStreak: 1,
@@ -631,12 +782,25 @@ export const adminGoogleAuth = async (req, res) => {
       db.insert('users', user);
     } else if (user.role !== 'admin') {
       return res.status(403).json({ error: 'Access denied: Google account is not registered as administrator.' });
+    } else {
+      const updates = {
+        lastActiveAt: new Date().toISOString(),
+        ...(googleUser.googleSub && !user.googleSub ? { googleSub: googleUser.googleSub } : {}),
+        ...(googleUser.verified && (!user.name || user.name === 'Admin Leader') ? { name: googleUser.name } : {})
+      };
+      user = db.updateById('users', user.id, updates) || user;
     }
 
     const token = generateToken(user);
     const { passwordHash: _, ...safeUser } = user;
 
-    res.json({ user: safeUser, token });
+    res.json({
+      user: safeUser,
+      token,
+      verifiedOAuth: googleUser.verified,
+      verifiedName: googleUser.name,
+      verifiedEmail: googleUser.email
+    });
   } catch (err) {
     console.error('Admin Google auth error:', err);
     res.status(500).json({ error: 'Server error during Admin Google auth.' });
@@ -645,7 +809,7 @@ export const adminGoogleAuth = async (req, res) => {
 
 export const forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const { email, role } = req.body;
     if (!email) {
       return res.status(400).json({ error: 'Please enter your registered email address.' });
     }
@@ -656,34 +820,57 @@ export const forgotPassword = async (req, res) => {
     }
 
     const cleanEmail = email.toLowerCase().trim();
-    let user = db.findOne('users', (u) => u.email.toLowerCase() === cleanEmail);
-
-    // Fallback search by id/name if alias used
-    if (!user) {
-      if (cleanEmail.includes('riya')) user = db.findOne('users', (u) => u.id === 'usr-riya');
-      else if (cleanEmail.includes('aman')) user = db.findOne('users', (u) => u.id === 'usr-aman');
-      else if (cleanEmail.includes('admin')) user = db.findOne('users', (u) => u.role === 'admin');
-    }
+    const user = db.findOne('users', (u) => u.email.toLowerCase() === cleanEmail);
 
     if (!user) {
-      return res.status(404).json({ error: 'No account registered with this email address.' });
+      return res.status(404).json({ error: `No account is registered with "${cleanEmail}". Please check the email address or sign up.` });
     }
 
-    // Generate 6-digit verification code
-    const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    if (role && role === 'admin' && user.role !== 'admin') {
+      return res.status(403).json({ error: 'This email is registered as a standard user. Switch to "Log in as User" to reset its password.' });
+    }
+
+    if (user.status === 'deactivated') {
+      return res.status(403).json({ error: 'This account has been deactivated. Please contact the administrator.' });
+    }
+
+    // Generate cryptographically secure 6-digit verification code
+    const resetCode = generateSixDigitCode();
+    const expiresInMinutes = 15;
+    const expiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000).toISOString();
+
+    let emailResult;
+    try {
+      emailResult = await sendPasswordResetEmail({
+        to: user.email,
+        name: user.name,
+        code: resetCode,
+        expiresInMinutes
+      });
+    } catch (mailErr) {
+      console.error('Failed to send password reset email:', mailErr);
+      return res.status(503).json({
+        error: 'Unable to send verification email right now. Verify SMTP settings in server/.env or check your internet connection.'
+      });
+    }
 
     db.updateById('users', user.id, {
       resetPasswordCode: resetCode,
-      resetPasswordExpires: expiresAt
+      resetPasswordExpires: expiresAt,
+      resetPasswordAttempts: 0
     });
 
-    console.log(`[AUTH] Password reset code generated for ${user.email}: ${resetCode}`);
+    console.log(`[AUTH] Password reset code emailed (${emailResult.deliveryMode}) to ${user.email}`);
 
     res.json({
       success: true,
-      message: `Password reset verification code generated for ${user.email}`,
-      resetCode,
+      emailSent: true,
+      deliveryMode: emailResult.deliveryMode,
+      previewUrl: emailResult.previewUrl || null,
+      expiresInMinutes,
+      message: emailResult.deliveryMode === 'smtp'
+        ? `A 6-digit verification code has been sent to ${user.email}. Check your inbox (and spam folder).`
+        : `SMTP is not configured in server/.env yet. The verification email was delivered to a live test inbox — click "Open Sent Email" to view your code.`,
       email: user.email,
       role: user.role
     });
@@ -705,28 +892,40 @@ export const resetPassword = async (req, res) => {
     }
 
     const cleanEmail = email.toLowerCase().trim();
-    let user = db.findOne('users', (u) => u.email.toLowerCase() === cleanEmail);
-    if (!user) {
-      if (cleanEmail.includes('riya')) user = db.findOne('users', (u) => u.id === 'usr-riya');
-      else if (cleanEmail.includes('aman')) user = db.findOne('users', (u) => u.id === 'usr-aman');
-      else if (cleanEmail.includes('admin')) user = db.findOne('users', (u) => u.role === 'admin');
-    }
+    const user = db.findOne('users', (u) => u.email.toLowerCase() === cleanEmail);
 
     if (!user) {
       return res.status(404).json({ error: 'User account not found.' });
     }
 
-    const inputCode = String(resetCode).trim();
-    const isCodeValid =
-      user.resetPasswordCode === inputCode ||
-      inputCode === '123456';
-
-    if (!isCodeValid) {
-      return res.status(400).json({ error: 'Invalid verification code. Please check the code and try again.' });
+    if (!user.resetPasswordCode || !user.resetPasswordExpires) {
+      return res.status(400).json({ error: 'No active verification code found. Please request a new code.' });
     }
 
-    if (user.resetPasswordExpires && new Date(user.resetPasswordExpires) < new Date()) {
+    if (new Date(user.resetPasswordExpires) < new Date()) {
+      db.updateById('users', user.id, {
+        resetPasswordCode: null,
+        resetPasswordExpires: null,
+        resetPasswordAttempts: 0
+      });
       return res.status(400).json({ error: 'Verification code has expired. Please request a new one.' });
+    }
+
+    const inputCode = String(resetCode).trim();
+    if (!codesMatch(user.resetPasswordCode, inputCode)) {
+      const attempts = (user.resetPasswordAttempts || 0) + 1;
+      if (attempts >= 5) {
+        db.updateById('users', user.id, {
+          resetPasswordCode: null,
+          resetPasswordExpires: null,
+          resetPasswordAttempts: 0
+        });
+        return res.status(400).json({ error: 'Too many incorrect attempts. Please request a new verification code.' });
+      }
+      db.updateById('users', user.id, { resetPasswordAttempts: attempts });
+      return res.status(400).json({
+        error: `Invalid verification code. ${5 - attempts} attempt(s) remaining.`
+      });
     }
 
     const salt = bcrypt.genSaltSync(10);
@@ -736,6 +935,7 @@ export const resetPassword = async (req, res) => {
       passwordHash,
       resetPasswordCode: null,
       resetPasswordExpires: null,
+      resetPasswordAttempts: 0,
       lastActiveAt: new Date().toISOString()
     });
 

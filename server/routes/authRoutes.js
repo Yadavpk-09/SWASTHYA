@@ -1,5 +1,6 @@
 import express from 'express';
 import {
+  getAuthConfig,
   register,
   login,
   demoLogin,
@@ -17,6 +18,9 @@ import {
 import { authenticateToken } from '../middleware/auth.js';
 
 const router = express.Router();
+
+// Public auth configuration (non-secret: Google Client ID & email delivery mode)
+router.get('/config', getAuthConfig);
 
 // Email verification & registration OTP
 router.post('/send-registration-otp', sendRegistrationOtp);

@@ -1,5 +1,5 @@
 // client/src/pages/AuthPage.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
 import {
@@ -19,7 +19,9 @@ import {
   Phone,
   MapPin,
   X,
-  Plus
+  Plus,
+  ExternalLink,
+  RefreshCw
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import {
@@ -47,15 +49,28 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
 
   // Forgot password state
   const [resetCodeInput, setResetCodeInput] = useState('');
-  const [generatedCode, setGeneratedCode] = useState('');
+  const [resetDeliveryInfo, setResetDeliveryInfo] = useState(null);
+  const [resetCooldown, setResetCooldown] = useState(0);
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
   // Sign Up OTP Verification State
   const [signupStep, setSignupStep] = useState('form'); // 'form' | 'otp'
   const [signupOtp, setSignupOtp] = useState('');
-  const [generatedSignupOtp, setGeneratedSignupOtp] = useState('');
+  const [signupDeliveryInfo, setSignupDeliveryInfo] = useState(null);
   const [otpCooldown, setOtpCooldown] = useState(0);
+
+  // Google Identity Services (real browser Google account fetching) state
+  const envGoogleClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
+  const [googleClientId, setGoogleClientId] = useState(envGoogleClientId);
+  const [gisReady, setGisReady] = useState(false);
+  const tokenClientRef = useRef(null);
+  const roleRef = useRef(role);
+  const oneTapShownRef = useRef(false);
+
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
 
   useEffect(() => {
     if (otpCooldown <= 0) return;
@@ -64,6 +79,14 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
     }, 1000);
     return () => clearInterval(timer);
   }, [otpCooldown]);
+
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResetCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resetCooldown]);
 
   // Domain Verification State & Live Validations
   const [domainStatus, setDomainStatus] = useState(null); // { loading, valid, verified, message }
@@ -128,11 +151,142 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
 
   const { showToast } = useToast();
 
+  // Fetch public auth configuration (Google OAuth Client ID & email mode)
+  useEffect(() => {
+    let active = true;
+    api.auth.getConfig()
+      .then((cfg) => {
+        if (!active) return;
+        const resolvedClientId = (envGoogleClientId || cfg?.googleClientId || '').trim();
+        if (resolvedClientId) {
+          setGoogleClientId(resolvedClientId);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep env value if present
+      });
+    return () => {
+      active = false;
+    };
+  }, [envGoogleClientId]);
+
+  // Initialize Google Identity Services to fetch signed-in Google account(s) from the browser
+  useEffect(() => {
+    if (!googleClientId) {
+      setGisReady(false);
+      return;
+    }
+
+    let cancelled = false;
+    let pollTimer = null;
+    let attempts = 0;
+
+    const initGis = () => {
+      if (cancelled) return;
+      if (!window.google?.accounts?.id) {
+        attempts += 1;
+        if (attempts < 40) {
+          pollTimer = setTimeout(initGis, 250);
+        }
+        return;
+      }
+
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: async (response) => {
+          if (!response?.credential) return;
+          setLoading(true);
+          try {
+            if (roleRef.current === 'admin') {
+              await adminGoogleLogin({ credential: response.credential });
+            } else {
+              await googleLogin({ credential: response.credential });
+            }
+          } catch (err) {
+            console.error(err);
+          } finally {
+            setLoading(false);
+          }
+        },
+        auto_select: false,
+        cancel_on_tap_outside: true,
+        use_fedcm_for_prompt: true
+      });
+
+      if (window.google.accounts.oauth2) {
+        tokenClientRef.current = window.google.accounts.oauth2.initTokenClient({
+          client_id: googleClientId,
+          scope: 'openid email profile',
+          callback: async (tokenResponse) => {
+            if (tokenResponse?.error) {
+              if (tokenResponse.error !== 'popup_closed_by_user' && tokenResponse.error !== 'access_denied') {
+                showToast({
+                  type: 'error',
+                  title: 'Google Sign-In Error',
+                  message: tokenResponse.error_description || tokenResponse.error
+                });
+              }
+              return;
+            }
+            if (!tokenResponse?.access_token) return;
+            setLoading(true);
+            try {
+              if (roleRef.current === 'admin') {
+                await adminGoogleLogin({ accessToken: tokenResponse.access_token });
+              } else {
+                await googleLogin({ accessToken: tokenResponse.access_token });
+              }
+            } catch (err) {
+              console.error(err);
+            } finally {
+              setLoading(false);
+            }
+          }
+        });
+      }
+
+      setGisReady(true);
+
+      // Automatically surface browser's existing Google account via One Tap / FedCM
+      if (!oneTapShownRef.current && mode !== 'forgot_password') {
+        oneTapShownRef.current = true;
+        try {
+          window.google.accounts.id.prompt();
+        } catch (e) {
+          // Ignore One Tap suppression errors
+        }
+      }
+    };
+
+    initGis();
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
+    };
+  }, [googleClientId]);
+
+  const handleGoogleButtonClick = () => {
+    if (googleClientId && gisReady && tokenClientRef.current) {
+      // Opens Google's real accounts.google.com/v3/signin/accountchooser popup listing all signed-in browser accounts
+      tokenClientRef.current.requestAccessToken({ prompt: 'select_account' });
+      return;
+    }
+    if (googleClientId && gisReady && window.google?.accounts?.id) {
+      window.google.accounts.id.prompt();
+      return;
+    }
+    setShowGoogleModal(true);
+    setIsEnteringCustomGoogle(false);
+  };
+
   const handleRoleSwitch = (newRole) => {
     setRole(newRole);
     setMode('login');
     setStep('request');
     setSignupStep('form');
+    setResetDeliveryInfo(null);
+    setResetCodeInput('');
     if (onRoleChange) onRoleChange(newRole);
   };
 
@@ -149,8 +303,11 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
         address: addressRes.valid ? addressRes.formatted : address.trim(),
         role
       });
-      setGeneratedSignupOtp(res.otp);
-      setSignupOtp(res.otp);
+      setSignupDeliveryInfo({
+        deliveryMode: res.deliveryMode,
+        previewUrl: res.previewUrl || null,
+        email: res.email
+      });
       setOtpCooldown(30);
     } catch (err) {
       console.error(err);
@@ -243,8 +400,12 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
             role
           });
 
-          setGeneratedSignupOtp(res.otp);
-          setSignupOtp(res.otp);
+          setSignupDeliveryInfo({
+            deliveryMode: res.deliveryMode,
+            previewUrl: res.previewUrl || null,
+            email: res.email
+          });
+          setSignupOtp('');
           setSignupStep('otp');
           setOtpCooldown(30);
           setLoading(false);
@@ -425,10 +586,36 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
 
     setLoading(true);
     try {
-      const res = await forgotPassword(email);
-      setGeneratedCode(res.resetCode);
-      setResetCodeInput(res.resetCode); // auto-fill for instant seamless verification
+      const res = await forgotPassword(email.trim().toLowerCase(), role);
+      setResetDeliveryInfo({
+        deliveryMode: res.deliveryMode,
+        previewUrl: res.previewUrl || null,
+        email: res.email,
+        expiresInMinutes: res.expiresInMinutes || 15
+      });
+      setResetCodeInput('');
+      setResetCooldown(30);
       setStep('reset');
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResendResetCode = async () => {
+    if (resetCooldown > 0 || !email.trim()) return;
+    setLoading(true);
+    try {
+      const res = await forgotPassword(email.trim().toLowerCase(), role);
+      setResetDeliveryInfo({
+        deliveryMode: res.deliveryMode,
+        previewUrl: res.previewUrl || null,
+        email: res.email,
+        expiresInMinutes: res.expiresInMinutes || 15
+      });
+      setResetCodeInput('');
+      setResetCooldown(30);
     } catch (err) {
       console.error(err);
     } finally {
@@ -439,6 +626,15 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
   // Forgot Password - Step 2: Confirm Reset
   const handleResetSubmit = async (e) => {
     e.preventDefault();
+    if (resetCodeInput.trim().length !== 6) {
+      showToast({
+        type: 'error',
+        title: 'Verification Code Required',
+        message: 'Please enter the 6-digit verification code sent to your email.'
+      });
+      return;
+    }
+
     if (newPassword !== confirmNewPassword) {
       showToast({
         type: 'error',
@@ -460,14 +656,16 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
     setLoading(true);
     try {
       await resetPassword({
-        email,
-        resetCode: resetCodeInput,
+        email: email.trim().toLowerCase(),
+        resetCode: resetCodeInput.trim(),
         newPassword
       });
       setPassword(newPassword);
       setMode('login');
       setStep('request');
-      setGeneratedCode('');
+      setResetDeliveryInfo(null);
+      setResetCodeInput('');
+      setResetCooldown(0);
       setNewPassword('');
       setConfirmNewPassword('');
     } catch (err) {
@@ -711,27 +909,69 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                     background: isThemeAdmin ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' : undefined
                   }}
                 >
-                  <span>{loading ? 'Generating Code...' : 'Send Verification Code'}</span>
+                  <span>{loading ? 'Sending Verification Email...' : 'Send Verification Code'}</span>
                   <ArrowRight size={16} />
                 </button>
               </form>
             ) : (
               <form onSubmit={handleResetSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                {/* Instant Verification Code Helper Banner */}
-                {generatedCode && (
+                {/* Email Delivery Status Banner */}
+                {resetDeliveryInfo && (
                   <div style={{
                     padding: '12px 14px',
                     borderRadius: '10px',
-                    background: 'rgba(16, 185, 129, 0.12)',
-                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    background: resetDeliveryInfo.deliveryMode === 'smtp'
+                      ? 'rgba(16, 185, 129, 0.12)'
+                      : 'rgba(56, 189, 248, 0.12)',
+                    border: resetDeliveryInfo.deliveryMode === 'smtp'
+                      ? '1px solid rgba(16, 185, 129, 0.35)'
+                      : '1px solid rgba(56, 189, 248, 0.35)',
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px'
+                    flexDirection: 'column',
+                    gap: '8px'
                   }}>
-                    <CheckCircle2 size={18} color="var(--emerald-primary)" style={{ flexShrink: 0 }} />
-                    <div style={{ fontSize: '0.82rem', color: '#a7f3d0' }}>
-                      Verification code generated: <strong style={{ color: '#ffffff', letterSpacing: '0.08em', fontSize: '0.95rem' }}>{generatedCode}</strong>
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+                      <CheckCircle2
+                        size={18}
+                        color={resetDeliveryInfo.deliveryMode === 'smtp' ? 'var(--emerald-primary)' : '#38bdf8'}
+                        style={{ flexShrink: 0, marginTop: '2px' }}
+                      />
+                      <div style={{ fontSize: '0.82rem', color: '#e2e8f0', lineHeight: 1.5 }}>
+                        {resetDeliveryInfo.deliveryMode === 'smtp' ? (
+                          <>
+                            We sent a 6-digit verification code to <strong style={{ color: '#ffffff' }}>{resetDeliveryInfo.email}</strong>. Please check your inbox (and spam folder).
+                          </>
+                        ) : (
+                          <>
+                            Test mode (no SMTP configured in <code>server/.env</code>): verification email dispatched for <strong style={{ color: '#ffffff' }}>{resetDeliveryInfo.email}</strong>. Open the inbox preview below to read your 6-digit code.
+                          </>
+                        )}
+                      </div>
                     </div>
+                    {resetDeliveryInfo.previewUrl && (
+                      <a
+                        href={resetDeliveryInfo.previewUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px',
+                          padding: '8px 12px',
+                          borderRadius: '8px',
+                          background: 'rgba(56, 189, 248, 0.2)',
+                          border: '1px solid rgba(56, 189, 248, 0.4)',
+                          color: '#bae6fd',
+                          fontSize: '0.8rem',
+                          fontWeight: 700,
+                          textDecoration: 'none'
+                        }}
+                      >
+                        <ExternalLink size={14} />
+                        <span>Open Sent Email Inbox</span>
+                      </a>
+                    )}
                   </div>
                 )}
 
@@ -743,10 +983,10 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                     type="text"
                     required
                     maxLength={6}
-                    placeholder="e.g. 123456"
+                    placeholder="Enter 6-digit code"
                     className="input-field"
                     value={resetCodeInput}
-                    onChange={(e) => setResetCodeInput(e.target.value)}
+                    onChange={(e) => setResetCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     style={{ textAlign: 'center', letterSpacing: '0.2em', fontSize: '1.1rem', fontWeight: 700 }}
                   />
                 </div>
@@ -812,9 +1052,46 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                     background: isThemeAdmin ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)' : undefined
                   }}
                 >
-                  <span>{loading ? 'Updating Password...' : 'Reset Password & Sign In'}</span>
+                  <span>{loading ? 'Updating Password...' : 'Verify Code & Reset Password'}</span>
                   <CheckCircle2 size={16} />
                 </button>
+
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
+                  <button
+                    type="button"
+                    onClick={() => { setStep('request'); setResetCodeInput(''); setResetDeliveryInfo(null); }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--text-secondary)',
+                      fontSize: '0.8rem',
+                      cursor: 'pointer',
+                      padding: 0
+                    }}
+                  >
+                    Change Email
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading || resetCooldown > 0}
+                    onClick={handleResendResetCode}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      color: resetCooldown > 0 ? 'var(--text-muted)' : (isThemeAdmin ? '#fbbf24' : 'var(--emerald-primary)'),
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      cursor: resetCooldown > 0 ? 'default' : 'pointer',
+                      padding: 0
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    <span>{resetCooldown > 0 ? `Resend in ${resetCooldown}s` : 'Resend Code'}</span>
+                  </button>
+                </div>
               </form>
             )}
           </div>
@@ -922,23 +1199,44 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                     To confirm this email address really exists and belongs to you, enter the 6-digit verification OTP sent to <strong style={{ color: '#ffffff' }}>{email}</strong>.
                   </p>
 
-                  {/* Instant Verification Code Helper Banner */}
-                  {generatedSignupOtp && (
+                  {/* Email Delivery Status Banner */}
+                  {signupDeliveryInfo && signupDeliveryInfo.deliveryMode === 'smtp' && (
                     <div style={{
                       marginTop: '4px',
-                      padding: '10px 14px',
+                      padding: '9px 12px',
                       borderRadius: '8px',
-                      background: 'rgba(0, 0, 0, 0.4)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      border: '1px solid rgba(255, 255, 255, 0.1)'
+                      background: 'rgba(16, 185, 129, 0.14)',
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                      fontSize: '0.78rem',
+                      color: '#a7f3d0'
                     }}>
-                      <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Verification OTP:</span>
-                      <strong style={{ color: isThemeAdmin ? '#fbbf24' : '#34d399', letterSpacing: '0.2em', fontSize: '1.15rem' }}>
-                        {generatedSignupOtp}
-                      </strong>
+                      OTP sent to your inbox. Check Spam/Junk if it does not arrive within a minute.
                     </div>
+                  )}
+                  {signupDeliveryInfo && signupDeliveryInfo.previewUrl && (
+                    <a
+                      href={signupDeliveryInfo.previewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{
+                        marginTop: '4px',
+                        padding: '8px 12px',
+                        borderRadius: '8px',
+                        background: 'rgba(56, 189, 248, 0.18)',
+                        border: '1px solid rgba(56, 189, 248, 0.4)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px',
+                        color: '#bae6fd',
+                        fontSize: '0.8rem',
+                        fontWeight: 700,
+                        textDecoration: 'none'
+                      }}
+                    >
+                      <ExternalLink size={14} />
+                      <span>Open Sent Email Inbox (Test Mode)</span>
+                    </a>
                   )}
                 </div>
 
@@ -1300,11 +1598,11 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
               </form>
             )}
 
-            {/* Google OAuth SSO Section (Opens Account Chooser) */}
+            {/* Google OAuth SSO Section (Opens Google's real account chooser popup when GOOGLE_CLIENT_ID is set) */}
             <div style={{ marginTop: '16px' }}>
               <button
                 type="button"
-                onClick={() => { setShowGoogleModal(true); setIsEnteringCustomGoogle(false); }}
+                onClick={handleGoogleButtonClick}
                 disabled={loading}
                 className="btn-secondary"
                 style={{
@@ -1324,9 +1622,7 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                   <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
                 </svg>
                 <span>
-                  {isThemeAdmin
-                    ? 'Admin Google Workspace SSO'
-                    : 'Continue with Google'}
+                  {isThemeAdmin ? 'Admin Google Workspace SSO' : 'Continue with Google'}
                 </span>
               </button>
             </div>
@@ -1390,6 +1686,43 @@ export const AuthPage = ({ initialRole = 'user', onRoleChange }) => {
                 <X size={20} />
               </button>
             </div>
+
+            {/* Setup Notice when Google OAuth Client ID is not configured */}
+            {!googleClientId && (
+              <div style={{
+                marginBottom: '14px',
+                padding: '12px',
+                borderRadius: '10px',
+                background: 'rgba(245, 158, 11, 0.1)',
+                border: '1px solid rgba(245, 158, 11, 0.35)',
+                fontSize: '0.76rem',
+                color: '#fde68a',
+                lineHeight: 1.5
+              }}>
+                <div style={{ fontWeight: 700, color: '#fbbf24', marginBottom: '4px' }}>
+                  Enable the real Google &ldquo;Choose an account&rdquo; popup (like Canva)
+                </div>
+                <div>
+                  1. Open{' '}
+                  <a
+                    href="https://console.cloud.google.com/apis/credentials"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: '#7dd3fc', textDecoration: 'underline' }}
+                  >
+                    Google Cloud Console → Credentials
+                  </a>{' '}
+                  and create an <strong>OAuth 2.0 Client ID (Web application)</strong>.
+                </div>
+                <div>
+                  2. Add Authorized JavaScript origin:{' '}
+                  <code style={{ color: '#fff', background: 'rgba(0,0,0,0.35)', padding: '1px 5px', borderRadius: '4px' }}>{window.location.origin}</code>
+                </div>
+                <div>
+                  3. Paste the Client ID into <code>client/.env</code> (<code>VITE_GOOGLE_CLIENT_ID=...</code>) and <code>server/.env</code> (<code>GOOGLE_CLIENT_ID=...</code>), then restart the servers.
+                </div>
+              </div>
+            )}
 
             {/* Account List */}
             {!isEnteringCustomGoogle ? (

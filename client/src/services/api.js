@@ -42,6 +42,7 @@ async function request(endpoint, options = {}) {
 export const api = {
   // Auth (User & Admin separate surfaces - Module 1)
   auth: {
+    getConfig: () => request('/auth/config'),
     login: (credentials) => request('/auth/login', { method: 'POST', body: JSON.stringify(credentials) }),
     register: (details) => request('/auth/register', { method: 'POST', body: JSON.stringify(details) }),
     demoLogin: (persona) => request('/auth/demo-login', { method: 'POST', body: JSON.stringify({ persona }) }),
@@ -53,7 +54,7 @@ export const api = {
     adminRegister: (details) => request('/auth/admin/register', { method: 'POST', body: JSON.stringify(details) }),
     adminGoogleLogin: (details) => request('/auth/admin/google', { method: 'POST', body: JSON.stringify(details) }),
     // Password Recovery
-    forgotPassword: (email) => request('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email }) }),
+    forgotPassword: (email, role) => request('/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email, role }) }),
     resetPassword: (payload) => request('/auth/reset-password', { method: 'POST', body: JSON.stringify(payload) }),
     // Email Verification & OTP
     verifyEmailDomain: (email) => request('/auth/verify-email-domain', { method: 'POST', body: JSON.stringify({ email }) }),
@@ -183,9 +184,13 @@ export const api = {
     updateRoadmapStep: (category, stepIndex, data) => request(`/admin/roadmaps/${category}/step/${stepIndex}`, { method: 'PUT', body: JSON.stringify(data) })
   },
 
-  // Chatbot (Module 13)
+  // Chatbot (Module 13 - Multi-provider LLM + Knowledge Base fallback)
   chat: {
-    ask: (message) => request('/chat/ask', { method: 'POST', body: JSON.stringify({ message }) })
+    getStatus: () => request('/chat/status'),
+    ask: (message, history = []) => request('/chat/ask', {
+      method: 'POST',
+      body: JSON.stringify({ message, history })
+    })
   }
 };
 

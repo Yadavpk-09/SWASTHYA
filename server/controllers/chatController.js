@@ -1,4 +1,8 @@
 // server/controllers/chatController.js
+import jwt from 'jsonwebtoken';
+import { db } from '../config/db.js';
+import { JWT_SECRET } from '../middleware/auth.js';
+import { generateLlmReply, resolveLlmConfig } from '../services/llmService.js';
 
 const KNOWLEDGE_RESPONSES = [
   {
@@ -48,47 +52,111 @@ const KNOWLEDGE_RESPONSES = [
   }
 ];
 
+function tryGetAuthenticatedUser(req) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.split(' ')[1];
+    const payload = jwt.verify(token, JWT_SECRET);
+    return db.findById('users', payload.id) || null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyTopic(message) {
+  const q = message.toLowerCase();
+  let bestMatch = null;
+  let highestScore = 0;
+
+  for (const item of KNOWLEDGE_RESPONSES) {
+    let score = 0;
+    for (const kw of item.keywords) {
+      if (q.includes(kw)) {
+        score += kw.length;
+      }
+    }
+    if (score > highestScore) {
+      highestScore = score;
+      bestMatch = item;
+    }
+  }
+
+  return bestMatch && highestScore > 0 ? bestMatch : null;
+}
+
+export const getChatStatus = (req, res) => {
+  const config = resolveLlmConfig();
+  res.json({
+    configured: config.configured,
+    provider: config.provider,
+    providerLabel: config.providerLabel,
+    model: config.model,
+    availableProviders: config.availableProviders
+  });
+};
+
 export const askChatbot = async (req, res) => {
   try {
-    const { message } = req.body;
-    if (!message || message.trim() === '') {
+    const { message, history = [] } = req.body;
+    if (!message || typeof message !== 'string' || message.trim() === '') {
       return res.status(400).json({ error: 'Message cannot be empty.' });
     }
 
-    const q = message.toLowerCase();
-    let bestMatch = null;
-    let highestScore = 0;
+    const cleanMessage = message.trim();
+    const user = tryGetAuthenticatedUser(req);
+    const bestMatch = classifyTopic(cleanMessage);
+    const disclaimer = 'SWASTHYA AI Assistant provides general fitness and wellness guidance only. It is not intended as medical advice or clinical diagnosis.';
 
-    for (const item of KNOWLEDGE_RESPONSES) {
-      let score = 0;
-      for (const kw of item.keywords) {
-        if (q.includes(kw)) {
-          score += kw.length;
+    // 1. Try configured LLM provider first (Gemini, Groq, OpenAI, OpenRouter, Custom, or Ollama)
+    const llmConfig = resolveLlmConfig();
+    let fallbackReason = null;
+
+    if (llmConfig.configured) {
+      try {
+        const llmResult = await generateLlmReply({
+          message: cleanMessage,
+          history,
+          user
+        });
+        if (llmResult && llmResult.reply) {
+          return res.json({
+            reply: llmResult.reply,
+            category: bestMatch ? bestMatch.category : 'AI Coach',
+            source: 'llm',
+            provider: llmResult.provider,
+            providerLabel: llmResult.providerLabel,
+            model: llmResult.model,
+            personalized: Boolean(user),
+            disclaimer,
+            timestamp: new Date().toISOString()
+          });
         }
-      }
-      if (score > highestScore) {
-        highestScore = score;
-        bestMatch = item;
+      } catch (llmErr) {
+        console.error(`[CHAT LLM ERROR] (${llmConfig.provider}/${llmConfig.model}):`, llmErr.message);
+        fallbackReason = `${llmConfig.providerLabel} temporarily unavailable`;
       }
     }
 
-    let responseText = '';
-    let category = 'General Advice';
-
-    if (bestMatch && highestScore > 0) {
-      responseText = bestMatch.answer;
-      category = bestMatch.category;
-    } else {
-      responseText = `Thanks for asking! As your SWASTHYA assistant, I recommend focusing on consistent daily habits: structured 3-4 day workouts, mindful yoga & breathing, 2.5L+ hydration, and wholesome protein-rich meals. You can explore our Exercise and Asana libraries for exact form guides!`;
-    }
+    // 2. Fallback to built-in curated knowledge base
+    const responseText = bestMatch
+      ? bestMatch.answer
+      : `Thanks for asking! As your SWASTHYA assistant, I recommend focusing on consistent daily habits: structured 3-4 day workouts, mindful yoga & breathing, 2.5L+ hydration, and wholesome protein-rich meals. You can explore our Exercise and Asana libraries for exact form guides!\n\n*(Tip: Add a free Gemini or Groq API key in \`server/.env\` to unlock full LLM answers for complex questions.)*`;
 
     res.json({
       reply: responseText,
-      category,
-      disclaimer: "SWASTHYA AI Assistant provides general fitness and wellness guidance only. It is not intended as medical advice or clinical diagnosis.",
+      category: bestMatch ? bestMatch.category : 'General Advice',
+      source: 'knowledge_base',
+      provider: null,
+      providerLabel: 'Knowledge Base',
+      model: null,
+      fallbackReason,
+      personalized: false,
+      disclaimer,
       timestamp: new Date().toISOString()
     });
   } catch (err) {
+    console.error('Chatbot error:', err);
     res.status(500).json({ error: 'Chatbot service error.' });
   }
 };

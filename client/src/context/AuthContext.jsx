@@ -85,9 +85,9 @@ export const AuthProvider = ({ children }) => {
     try {
       const res = await api.auth.sendRegistrationOtp(details);
       showToast({
-        type: 'success',
-        title: 'Verification OTP Sent',
-        message: `A 6-digit OTP has been sent to ${res.email}.`
+        type: res.deliveryMode === 'smtp' ? 'success' : 'info',
+        title: res.deliveryMode === 'smtp' ? 'Verification OTP Sent' : 'Test Email Dispatched',
+        message: res.message || `A 6-digit OTP has been sent to ${res.email}.`
       });
       return res;
     } catch (err) {
@@ -156,9 +156,12 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const googleLogin = async (email, name, avatarUrl) => {
+  const googleLogin = async (emailOrPayload, name, avatarUrl) => {
     try {
-      const res = await api.auth.googleLogin({ email, name, avatarUrl });
+      const payload = typeof emailOrPayload === 'object' && emailOrPayload !== null
+        ? emailOrPayload
+        : { email: emailOrPayload, name, avatarUrl };
+      const res = await api.auth.googleLogin(payload);
       setAuthToken(res.token);
       setTokenState(res.token);
       setUser(res.user);
@@ -173,8 +176,12 @@ export const AuthProvider = ({ children }) => {
       }
       showToast({
         type: 'success',
-        title: isNew ? 'Welcome to SWASTHYA!' : 'Google OAuth Connected',
-        message: isNew ? `Account created for ${res.user.name}! Let's generate your personal plan.` : `Signed in as ${res.user.name}`
+        title: res.verifiedOAuth
+          ? (isNew ? 'Google Account Verified & Created' : 'Google Account Verified')
+          : (isNew ? 'Welcome to SWASTHYA!' : 'Google Account Connected'),
+        message: res.verifiedOAuth
+          ? `Verified as ${res.user.name} (${res.user.email})`
+          : (isNew ? `Account created for ${res.user.name}! Let's generate your personal plan.` : `Signed in as ${res.user.name}`)
       });
       return res.user;
     } catch (err) {
@@ -245,17 +252,22 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const adminGoogleLogin = async (email, name, avatarUrl) => {
+  const adminGoogleLogin = async (emailOrPayload, name, avatarUrl) => {
     try {
-      const res = await api.auth.adminGoogleLogin({ email, name, avatarUrl });
+      const payload = typeof emailOrPayload === 'object' && emailOrPayload !== null
+        ? emailOrPayload
+        : { email: emailOrPayload, name, avatarUrl };
+      const res = await api.auth.adminGoogleLogin(payload);
       setAuthToken(res.token);
       setTokenState(res.token);
       setUser(res.user);
       setActiveTab('admin');
       showToast({
         type: 'success',
-        title: 'Admin OAuth Verified',
-        message: `Admin session started as ${res.user.name}`
+        title: res.verifiedOAuth ? 'Admin Google Account Verified' : 'Admin OAuth Verified',
+        message: res.verifiedOAuth
+          ? `Verified as ${res.user.name} (${res.user.email})`
+          : `Admin session started as ${res.user.name}`
       });
       return res.user;
     } catch (err) {
@@ -288,20 +300,20 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const forgotPassword = async (email) => {
+  const forgotPassword = async (email, role) => {
     try {
-      const res = await api.auth.forgotPassword(email);
+      const res = await api.auth.forgotPassword(email, role);
       showToast({
-        type: 'info',
-        title: 'Reset Code Sent',
-        message: res.message || 'Verification code generated'
+        type: res.deliveryMode === 'smtp' ? 'success' : 'info',
+        title: res.deliveryMode === 'smtp' ? 'Verification Code Emailed' : 'Test Email Sent',
+        message: res.message || 'Verification code sent to your email address.'
       });
       return res;
     } catch (err) {
       showToast({
         type: 'error',
         title: 'Reset Request Failed',
-        message: err.message || 'Could not process password reset'
+        message: err.message || 'Could not send password reset email'
       });
       throw err;
     }
