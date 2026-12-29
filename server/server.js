@@ -19,11 +19,24 @@ import nutritionRoutes from './routes/nutritionRoutes.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/+$/, '');
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 
 // Middlewares
 app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+  origin: CORS_ORIGINS.length > 0
+    ? (origin, callback) => {
+        if (!origin || CORS_ORIGINS.includes(origin)) {
+          callback(null, true);
+        } else {
+          callback(new Error(`Origin ${origin} not allowed by CORS`));
+        }
+      }
+    : '*',
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 app.use(express.json());
@@ -203,8 +216,8 @@ app.get('/', (req, res) => {
       To use the full SWASTHYA Web Application (Dashboard, Plans, Workouts, and Yoga), click below to launch the frontend interface:
     </p>
     <div style="display: flex; justify-content: center; flex-wrap: wrap; gap: 12px;">
-      <a href="http://localhost:5173" class="btn-primary">
-        <span>🚀 Open Web App (localhost:5173)</span>
+      <a href="${CLIENT_URL}" class="btn-primary">
+        <span>🚀 Open Web App</span>
       </a>
       <a href="/api/health" class="btn-secondary">
         <span>🩺 Health Check API</span>
@@ -237,7 +250,7 @@ app.get('/', (req, res) => {
     status: 'online',
     platform: 'SWASTHYA - Personalized Fitness & Yoga Management Platform API',
     version: '2.0',
-    clientUrl: 'http://localhost:5173',
+    clientUrl: CLIENT_URL,
     healthCheck: '/api/health',
     endpoints: [
       '/api/auth',

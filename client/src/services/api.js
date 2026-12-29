@@ -1,6 +1,6 @@
 // client/src/services/api.js
 
-const API_BASE = '/api';
+const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '');
 
 export function getAuthToken() {
   return localStorage.getItem('swasthya_token');
@@ -28,11 +28,13 @@ async function request(endpoint, options = {}) {
       headers
     });
 
-    const data = await res.json();
+    const contentType = res.headers.get('content-type') || '';
+    const data = contentType.includes('application/json') ? await res.json() : null;
+
     if (!res.ok) {
-      throw new Error(data.error || `Request failed with status ${res.status}`);
+      throw new Error(data?.error || `Request failed with status ${res.status}`);
     }
-    return data;
+    return data ?? {};
   } catch (err) {
     console.error(`API Error on ${endpoint}:`, err);
     throw err;

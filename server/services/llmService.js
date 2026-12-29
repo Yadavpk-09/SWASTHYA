@@ -196,7 +196,7 @@ async function callOpenAiCompatible({ provider, model, systemPrompt, messages })
   else if (provider === 'openai') apiKey = getEnv('OPENAI_API_KEY');
   else if (provider === 'openrouter') {
     apiKey = getEnv('OPENROUTER_API_KEY');
-    extraHeaders['HTTP-Referer'] = 'http://localhost:5173';
+    extraHeaders['HTTP-Referer'] = getEnv('CLIENT_URL') || 'http://localhost:5173';
     extraHeaders['X-Title'] = 'SWASTHYA AI Assistant';
   } else if (provider === 'custom') {
     apiKey = getEnv('LLM_API_KEY');
