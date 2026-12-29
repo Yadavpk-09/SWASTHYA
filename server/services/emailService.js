@@ -7,7 +7,7 @@ let cachedEtherealTransporter = null;
 let cachedEtherealAccount = null;
 
 function getEnv(name) {
-  return (process.env[name] || '').trim();
+  return (process.env[name] || '').trim().replace(/^["']|["']$/g, '').trim();
 }
 
 export function isResendConfigured() {
@@ -65,6 +65,7 @@ async function sendViaBrevo({ to, subject, text, html }) {
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    console.error(`[BREVO ERROR] HTTP ${resp.status}:`, JSON.stringify(data));
     throw new Error(data?.message || `Brevo API failed with status ${resp.status}`);
   }
 
@@ -98,7 +99,8 @@ async function sendViaResend({ to, subject, text, html }) {
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data?.message || `Resend API failed with status ${resp.status}`);
+    console.error(`[RESEND ERROR] HTTP ${resp.status}:`, JSON.stringify(data));
+    throw new Error(data?.message || data?.name || `Resend API failed with status ${resp.status}`);
   }
 
   return {
